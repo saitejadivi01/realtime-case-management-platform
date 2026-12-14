@@ -1,25 +1,23 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
-
+  workflow_dispatch:
 permissions:
   contents: read
-
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
       - name: Install dependencies
-        run: npm ci
-      - name: Type-check, test, and build
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Typecheck, test and build
         run: npm run check
+      - name: HTTP smoke test
+        run: bash scripts/smoke.sh

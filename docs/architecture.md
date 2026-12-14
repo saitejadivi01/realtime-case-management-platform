@@ -1,27 +1,19 @@
-# Architecture Notes
+# Architecture decisions
 
-## Design goals
+## Modular service instead of microservices
+A single deployable API provides a simple transaction boundary. Repository, cache, authentication, and event adapters are separate so that infrastructure is replaceable. The Kafka receipt worker is a separate process.
 
-- Deliver case changes to connected clients in real time.
-- Preserve an immutable audit stream for downstream consumers.
-- Scale API instances horizontally by using Redis Pub/Sub.
-- Prevent lost updates with optimistic concurrency control.
-- Keep local development easy with an in-memory mode.
+## Concurrency and audit
+The caller supplies `expectedVersion`. A service-side check provides useful errors and the SQL compare-and-set predicate is authoritative against races. The history event is inserted in the same transaction, keyed uniquely by case and version. The memory adapter performs the compare-and-set synchronously before returning its promise.
 
-## Request flow
+## Event delivery
+Local listeners receive committed events, Redis relays to other instances, and Kafka receives the same stable event ID. The receipt worker uses `ON CONFLICT DO NOTHING` on that ID. Events are best effort: a process crash after commit and before publication can lose external notifications. A transactional outbox with a relay and retries is the next step. The dashboard polls as a recovery path. Subscription queues are capped; slow subscriber streams terminate instead of accumulating unlimited events.
 
-1. A client sends a GraphQL mutation with user and correlation headers.
-2. The API validates authorization and input.
-3. The repository persists the state change.
-4. The cache is refreshed.
-5. A real-time event is emitted locally and through Redis Pub/Sub.
-6. The same domain event is published to Kafka/Redpanda.
-7. The audit worker consumes the event idempotently and persists it.
+## Caching
+Only individual-case reads use Redis. List reads and update checks go directly to the source of truth. Cache writes compare versions to reduce stale overwrites; entries expire after 30 seconds. Redis failure does not undo a committed write. The cache cannot provide strict read-after-write consistency during an outage.
 
-## Production considerations
+## Auth
+JWTs are signed with HS256, verified for issuer, audience, expiry and role. Demo tokens expire after one hour and are held in browser memory, not local storage. HTTP and WebSocket contexts verify tokens; a long-lived subscription established before expiration is not continuously revalidated, so this needs session expiry enforcement for production. All authenticated roles can read all demo cases; there is no tenant/resource isolation. Demo role selection is not identity proof. `DEMO_MODE=false` disables local token issuance; replace it with a real OIDC integration before deployment.
 
-- Replace header-based demo authorization with OIDC/JWT verification and JWKS rotation.
-- Use managed PostgreSQL, Redis, and Kafka with TLS and secret management.
-- Add OpenTelemetry traces, Prometheus metrics, alerting, and dead-letter topics.
-- Add schema compatibility controls and a transactional outbox for guaranteed event delivery.
-- Apply rate limits, persisted GraphQL operations, and field-level authorization.
+## Schema and migrations
+The v2 PostgreSQL schema uses new tables and a new Compose project volume to avoid destructively editing v1. JSONB snapshots keep full case and event data together, while explicit columns enable version checks and indexed sorting/filtering. Use versioned migrations and a tested data migration before upgrading a populated v1 environment.

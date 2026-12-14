@@ -1,0 +1,76 @@
+name: caseflow-v2
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cases
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+    ports: ['127.0.0.1:5432:5432']
+    volumes:
+      - caseflow-data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL','pg_isready -U app -d cases']
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  redis:
+    image: redis:7-alpine
+    ports: ['127.0.0.1:6379:6379']
+    healthcheck:
+      test: ['CMD','redis-cli','ping']
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  redpanda:
+    image: redpandadata/redpanda:v24.3.3
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda:29092,external://localhost:9092
+    ports: ['127.0.0.1:9092:9092']
+    healthcheck:
+      test: ['CMD-SHELL','rpk cluster health | grep -q "Healthy:.*true"']
+      interval: 10s
+      timeout: 5s
+      retries: 15
+  app:
+    profiles: [app]
+    build: .
+    environment: &app-env
+      PORT: '4000'
+      HOST: '0.0.0.0'
+      DATA_STORE: postgres
+      DEMO_MODE: 'true'
+      DEMO_PASSWORD: ${DEMO_PASSWORD:-local-demo-only}
+      JWT_SECRET: ${JWT_SECRET:-replace-this-local-only-secret-with-32-random-characters}
+      DATABASE_URL: postgresql://app:app@postgres:5432/cases
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:29092
+    ports: ['127.0.0.1:4000:4000']
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      redpanda: {condition: service_healthy}
+    healthcheck:
+      test: ['CMD','node','-e','fetch("http://localhost:4000/ready").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  worker:
+    profiles: [app]
+    build: .
+    command: ['node','dist/server/worker.js']
+    environment: *app-env
+    depends_on:
+      app: {condition: service_healthy}
+volumes:
+  caseflow-data:

@@ -1,81 +1,53 @@
-import pino from "pino";
-import { CaseService } from "./caseService.js";
-import { MemoryCaseCache } from "./cache/memoryCaseCache.js";
-import { RedisCaseCache } from "./cache/redisCaseCache.js";
-import { config } from "./config.js";
-import {
-  KafkaAuditPublisher,
-  NoopAuditPublisher,
-  type AuditPublisher,
-} from "./events/kafkaAuditPublisher.js";
-import { RealtimeEventBus } from "./events/realtimeEventBus.js";
-import { InMemoryCaseRepository } from "./repository/inMemoryCaseRepository.js";
-import { PostgresCaseRepository } from "./repository/postgresCaseRepository.js";
-import type { CaseRepository } from "./repository/caseRepository.js";
-import { createServer } from "./server.js";
-
-const logger = pino({ level: config.logLevel });
-
-const repository: CaseRepository =
-  config.dataStore === "postgres"
-    ? new PostgresCaseRepository(config.databaseUrl)
-    : new InMemoryCaseRepository();
-
-const cache = config.redisUrl
-  ? new RedisCaseCache(config.redisUrl, config.cacheTtlSeconds)
-  : new MemoryCaseCache(config.cacheTtlSeconds);
-
-const realtimeEvents = new RealtimeEventBus();
-const auditPublisher: AuditPublisher = config.kafkaBrokers?.length
-  ? new KafkaAuditPublisher(
-      config.kafkaBrokers,
-      config.kafkaClientId,
-      config.kafkaTopic,
-    )
-  : new NoopAuditPublisher();
-
-try {
-  if (cache instanceof RedisCaseCache) await cache.connect();
-  await realtimeEvents.connect(config.redisUrl);
-  await auditPublisher.connect();
-
-  const caseService = new CaseService(
-    repository,
-    cache,
-    realtimeEvents,
-    auditPublisher,
-  );
-  const server = await createServer({
-    caseService,
-    realtimeEvents,
-    logLevel: config.logLevel,
-  });
-
-  server.httpServer.listen(config.port, () => {
-    logger.info({
-      message: "API started",
-      graphql: `http://localhost:${config.port}/graphql`,
-      websocket: `ws://localhost:${config.port}/graphql`,
-      health: `http://localhost:${config.port}/health`,
-      dataStore: config.dataStore,
-    });
-  });
-
-  const shutdown = async (signal: string) => {
-    logger.info({ signal, message: "Graceful shutdown started" });
-    await Promise.all([
-      server.stop(),
-      repository.close(),
-      cache.close(),
-      realtimeEvents.close(),
-      auditPublisher.close(),
-    ]);
-    process.exit(0);
-  };
-
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
-} catch (error) {
-  logger.fatal({ error }, "Application failed to start");
-  process.exit(1);
-}
+import {randomUUID} from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import {existsSync} from 'node:fs';
+import express from 'express';
+import {ApolloServer} from '@apollo/server';
+import {expressMiddleware} from '@apollo/server/express4';
+import {ApolloServerPluginDrainHttpServer} from '@apollo/server/plugin/drainHttpServer';
+import {makeExecutableSchema} from '@graphql-tools/schema';
+import {GraphQLError} from 'graphql';
+import {useServer} from 'graphql-ws/lib/use/ws';
+import {WebSocketServer} from 'ws';
+import {Redis} from 'ioredis';
+import pino from 'pino';
+import {z,ZodError} from 'zod';
+import {config} from './config.js';
+import {Auth,passwordMatches} from './auth.js';
+import {AppError,ROLES,type Actor,type CreateInput,type UpdateInput,type Status} from './domain.js';
+import {MemoryRepository} from './repository.js';
+import {PostgresRepository} from './postgres.js';
+import {EventBus,RedisCache} from './events.js';
+import {CaseService} from './service.js';
+import {typeDefs} from './schema.js';
+const logger=pino();const warn=(error:unknown)=>logger.warn({err:error},'Optional infrastructure operation failed');
+const repository=config.DATA_STORE==='postgres'?new PostgresRepository(config.DATABASE_URL):new MemoryRepository();
+if(repository instanceof PostgresRepository)await repository.ready();
+const redis=config.REDIS_URL?new Redis(config.REDIS_URL,{lazyConnect:true,enableOfflineQueue:false,maxRetriesPerRequest:1,commandTimeout:2000}):undefined;
+redis?.on('error',warn);await redis?.connect();
+const bus=new EventBus(warn);await bus.connect(config.REDIS_URL,config.brokers,config.KAFKA_TOPIC);
+const service=new CaseService(repository,bus,redis?new RedisCache(redis):undefined,warn);
+const auth=new Auth(config.JWT_SECRET);
+const idOrNew=(value:unknown)=>{const result=z.string().uuid().safeParse(value);return result.success?result.data:randomUUID();};
+type Context={actor:Actor;correlationId:string};
+const makeContext=async(header:unknown,correlation:unknown):Promise<Context>=>{try{return {actor:await auth.verify(header),correlationId:idOrNew(correlation)};}catch{throw new GraphQLError('Sign in with a valid token.',{extensions:{code:'UNAUTHENTICATED',http:{status:401}}});}};
+const health=()=>({status:'UP',service:'realtime-case-management-platform',timestamp:new Date().toISOString()});
+const schema=makeExecutableSchema({typeDefs,resolvers:{Query:{case:(_:unknown,a:{id:string})=>service.get(a.id),cases:(_:unknown,a:{status?:Status|null;limit?:number|null})=>service.list(a.status??undefined,a.limit??100),caseHistory:(_:unknown,a:{id:string})=>service.history(a.id),health},Mutation:{createCase:(_:unknown,a:{input:CreateInput},c:Context)=>service.create(a.input,c.actor,c.correlationId),updateCaseStatus:(_:unknown,a:{input:UpdateInput},c:Context)=>service.update(a.input,c.actor,c.correlationId)},Subscription:{caseUpdated:{subscribe:(_:unknown,a:{id?:string})=>bus.subscribe(a.id)}}}});
+const app=express();app.disable('x-powered-by');const server=http.createServer(app);
+const ws=new WebSocketServer({server,path:'/graphql',maxPayload:64*1024});
+const wsCleanup=useServer({schema,onConnect:async(ctx)=>{try{await auth.verify(ctx.connectionParams?.authorization);return true;}catch{return false;}},context:ctx=>makeContext(ctx.connectionParams?.authorization,ctx.connectionParams?.correlationId)},ws as unknown as Parameters<typeof useServer>[1]);
+const apollo=new ApolloServer<Context>({schema,includeStacktraceInErrorResponses:false,formatError:(formatted,error)=>{const original=error instanceof GraphQLError?error.originalError:undefined;if(original instanceof AppError)return {message:original.message,extensions:{code:original.code}};if(original instanceof ZodError)return {message:'Invalid input: '+original.issues.map(x=>x.path.join('.')).join(', '),extensions:{code:'BAD_USER_INPUT'}};if(formatted.extensions?.code==='INTERNAL_SERVER_ERROR'){logger.error({err:error},'GraphQL error');return {message:'Unexpected server error',extensions:{code:'INTERNAL_SERVER_ERROR'}};}return formatted;},plugins:[ApolloServerPluginDrainHttpServer({httpServer:server}),{async serverWillStart(){return {async drainServer(){await wsCleanup.dispose();}};}}]});
+await apollo.start();
+app.use((req,res,next)=>{const correlationId=idOrNew(req.headers['x-correlation-id']);res.setHeader('x-correlation-id',correlationId);req.headers['x-correlation-id']=correlationId;res.setHeader('x-content-type-options','nosniff');res.setHeader('referrer-policy','no-referrer');const start=performance.now();res.on('finish',()=>logger.info({method:req.method,path:req.path,status:res.statusCode,correlationId,durationMs:Math.round(performance.now()-start)}));next();});
+app.use(express.json({limit:'100kb'}));app.get('/health',(_req,res)=>res.json(health()));
+app.get('/ready',async(_req,res)=>{try{if(repository instanceof PostgresRepository)await repository.ready();res.json({status:'READY'});}catch{res.status(503).json({status:'NOT_READY'});}});
+app.get('/api/config',(_req,res)=>res.json({demoMode:config.demo}));
+app.post('/api/login',async(req,res)=>{if(!config.demo){res.sendStatus(404);return;}const parsed=z.object({role:z.enum(ROLES),password:z.string().max(256)}).safeParse(req.body);if(!parsed.success||!passwordMatches(parsed.data.password,config.DEMO_PASSWORD!)){res.status(401).json({error:'Invalid demo credentials'});return;}try{res.setHeader('Cache-Control','no-store');res.json({token:await auth.issue(parsed.data.role),role:parsed.data.role});}catch(e){logger.error({err:e},'Token issuance failed');res.sendStatus(500);}});
+app.use('/graphql',expressMiddleware(apollo,{context:({req})=>makeContext(req.headers.authorization,req.headers['x-correlation-id'])}));
+const webRoot=path.resolve('dist/web');if(existsSync(path.join(webRoot,'index.html'))){app.use(express.static(webRoot));app.get('/',(_req,res)=>res.sendFile(path.join(webRoot,'index.html')));}
+// Seed only a fresh local demo; no employer or customer data.
+if(config.demo&&(await service.list(undefined,1)).length===0){const actor:Actor={userId:'demo-seeder',role:'ADMIN'};const examples=[['CUST-1001','Unrecognized card transaction','Customer reported an unfamiliar card transaction.','HIGH','Fraud operations'],['CUST-1002','Policy document correction','Customer requested a correction to the mailing address.','MEDIUM','Customer care'],['CUST-1003','Payment processing delay','A synthetic payment remains pending after submission.','CRITICAL','Payments'],['CUST-1004','Account profile update','Customer needs assistance updating profile information.','LOW','Customer care']] as const;for(const [customerReference,title,description,priority,assignedTo] of examples)await service.create({customerReference,title,description,priority,assignedTo},actor,randomUUID());}
+server.listen(config.PORT,config.HOST,()=>logger.info({url:`http://${config.HOST}:${config.PORT}`},'Case API listening'));
+let stopping=false;async function stop(){if(stopping)return;stopping=true;try{await apollo.stop();await Promise.allSettled([repository.close(),redis?.quit(),bus.close()]);}catch(e){logger.error({err:e},'Shutdown failed');process.exitCode=1;}}
+process.on('SIGINT',()=>void stop());process.on('SIGTERM',()=>void stop());
